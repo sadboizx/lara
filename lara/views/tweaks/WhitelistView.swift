@@ -11,6 +11,9 @@ import Darwin
 struct WhitelistView: View {
     @ObservedObject private var mgr = laramgr.shared
 
+    // SF_IMMUTABLE, set by `chflags schg`.
+    private static let schgFlag: UInt32 = 0x0002_0000
+
     private struct wlfile: Identifiable {
         let id = UUID()
         let name: String
@@ -21,9 +24,22 @@ struct WhitelistView: View {
         .init(name: "Rejections.plist", path: "/private/var/db/MobileIdentityData/Rejections.plist"),
         .init(name: "AuthListBannedUpps.plist", path: "/private/var/db/MobileIdentityData/AuthListBannedUpps.plist"),
         .init(name: "AuthListBannedCdHashes.plist", path: "/private/var/db/MobileIdentityData/AuthListBannedCdHashes.plist"),
+        .init(name: "Indeterminates.plist", path: "/private/var/db/MobileIdentityData/Indeterminates.plist"),
     ]
 
+    // Everything Patch locks with schg once the plists have been emptied.
+    // The OCSP cache is a SQLite database, so its -wal/-shm sidecars are
+    // locked too when they exist; they are never written to here.
+    private var lockFiles: [wlfile] {
+        files + [
+            .init(name: "ocspcache.sqlite3", path: "/private/var/protected/trustd/private/ocspcache.sqlite3"),
+            .init(name: "ocspcache.sqlite3-wal", path: "/private/var/protected/trustd/private/ocspcache.sqlite3-wal"),
+            .init(name: "ocspcache.sqlite3-shm", path: "/private/var/protected/trustd/private/ocspcache.sqlite3-shm"),
+        ]
+    }
+
     @State private var contents: [String: String] = [:]
+    @State private var schgStatus: [String: String] = [:]
     @State private var status: String?
     @State private var patching = false
 
@@ -49,10 +65,30 @@ struct WhitelistView: View {
                         patchall()
                     }
                     .disabled(!mgr.sbxready || patching)
+
+                    Button("Check schg Status") {
+                        checkschgstatus()
+                    }
+                    .disabled(!mgr.sbxready || patching)
                 } header: {
                     Text("Actions")
                 } footer: {
-                    Text("Overwrites MobileIdentityData blacklist files with an empty plist.")
+                    Text("Overwrites MobileIdentityData blacklist files with an empty plist, then locks them and the trustd OCSP cache with chflags schg so they cannot be rewritten. Patch clears schg first when re-running.")
+                }
+
+                Section {
+                    ForEach(lockFiles) { f in
+                        HStack {
+                            Text(f.name)
+                                .font(.system(size: 13, design: .monospaced))
+                            Spacer()
+                            Text(schgStatus[f.path] ?? "(not checked)")
+                                .font(.system(size: 13, design: .monospaced))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("schg Status")
                 }
 
                 ForEach(files) { f in
@@ -79,6 +115,7 @@ struct WhitelistView: View {
             .onAppear {
                 if mgr.sbxready {
                     loadall()
+                    checkschgstatus()
                 }
             }
         }
@@ -121,6 +158,15 @@ struct WhitelistView: View {
 
         var failures: [String] = []
 
+        // A previous Patch run leaves these files schg-locked, which would
+        // make the writes below fail. Clear the flag first; files that are
+        // not locked (or do not exist yet) need no chflags call at all.
+        for f in lockFiles {
+            if let failure = setschg(path: f.path, enabled: false) {
+                failures.append("\(f.name): \(failure)")
+            }
+        }
+
         for f in files {
             let result = sbxwrite(path: f.path, data: data)
             if !result.hasPrefix("ok") {
@@ -128,13 +174,75 @@ struct WhitelistView: View {
             }
         }
 
+        // Lock everything again, including the OCSP cache, so trustd and
+        // MobileIdentityData cannot repopulate the blacklist.
+        for f in lockFiles {
+            if let failure = setschg(path: f.path, enabled: true) {
+                failures.append("\(f.name): \(failure)")
+            }
+        }
+
         if failures.isEmpty {
-            status = "Patched all files!"
+            status = "Patched all files and set schg!"
         } else {
-            status = "Failed to patch: \(failures.joined(separator: ", "))"
+            status = "Finished with failures: \(failures.joined(separator: ", "))"
         }
 
         loadall()
+        checkschgstatus()
+    }
+
+    private func checkschgstatus() {
+        guard mgr.sbxready else {
+            status = "sandbox escape not ready"
+            return
+        }
+        var next: [String: String] = [:]
+        for f in lockFiles {
+            if let flags = fileflags(path: f.path) {
+                let locked = flags & Self.schgFlag != 0
+                next[f.path] = String(
+                    format: "schg %@ (flags 0x%x)",
+                    locked ? "ON" : "OFF",
+                    flags
+                )
+            } else {
+                next[f.path] = "(missing)"
+            }
+        }
+        schgStatus = next
+    }
+
+    private func fileflags(path: String) -> UInt32? {
+        var st = stat()
+        guard stat(path, &st) == 0 else {
+            return nil
+        }
+        return st.st_flags
+    }
+
+    // Returns nil on success, when the file is missing, or when it already
+    // has the requested state. Otherwise returns a failure description.
+    // Note that setting or clearing SF_IMMUTABLE normally requires
+    // superuser privileges, so this can fail with EPERM even after a
+    // sandbox escape; the errno is surfaced to the user either way.
+    private func setschg(path: String, enabled: Bool) -> String? {
+        guard let flags = fileflags(path: path) else {
+            return nil
+        }
+        let newFlags = enabled ? flags | Self.schgFlag : flags & ~Self.schgFlag
+        guard newFlags != flags else {
+            return nil
+        }
+        guard chflags(path, newFlags) == 0 else {
+            return "chflags \(enabled ? "schg" : "noschg") failed: errno=\(errno) \(String(cString: strerror(errno)))"
+        }
+        // Verify the flag actually stuck rather than trusting chflags.
+        guard let verified = fileflags(path: path),
+              (verified & Self.schgFlag != 0) == enabled else {
+            return "chflags \(enabled ? "schg" : "noschg") did not take effect"
+        }
+        return nil
     }
 
     private func sbxread(path: String, maxSize: Int) -> Data? {
