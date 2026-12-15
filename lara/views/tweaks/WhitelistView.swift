@@ -11,8 +11,12 @@ import Darwin
 struct WhitelistView: View {
     @ObservedObject private var mgr = laramgr.shared
 
-    // SF_IMMUTABLE, set by `chflags schg`.
-    private static let schgFlag: UInt32 = 0x0002_0000
+    // Darwin file flags.
+    // UF_IMMUTABLE (uchg): settable/clearable by the file owner without root.
+    // SF_IMMUTABLE (schg): requires effective UID 0.
+    private static let ufImmutable: UInt32 = 0x0000_0002
+    private static let sfImmutable: UInt32 = 0x0002_0000
+    private static let lockMask: UInt32 = ufImmutable | sfImmutable
 
     private struct wlfile: Identifiable {
         let id = UUID()
@@ -27,7 +31,7 @@ struct WhitelistView: View {
         .init(name: "Indeterminates.plist", path: "/private/var/db/MobileIdentityData/Indeterminates.plist"),
     ]
 
-    // Everything Patch locks with schg once the plists have been emptied.
+    // Everything Patch locks once the plists have been emptied.
     // The OCSP cache is a SQLite database, so its -wal/-shm sidecars are
     // locked too when they exist; they are never written to here.
     private var lockFiles: [wlfile] {
@@ -39,7 +43,7 @@ struct WhitelistView: View {
     }
 
     @State private var contents: [String: String] = [:]
-    @State private var schgStatus: [String: String] = [:]
+    @State private var lockStatus: [String: String] = [:]
     @State private var status: String?
     @State private var patching = false
 
@@ -66,14 +70,14 @@ struct WhitelistView: View {
                     }
                     .disabled(!mgr.sbxready || patching)
 
-                    Button("Check schg Status") {
-                        checkschgstatus()
+                    Button("Check Lock Status") {
+                        checklockstatus()
                     }
                     .disabled(!mgr.sbxready || patching)
                 } header: {
                     Text("Actions")
                 } footer: {
-                    Text("Overwrites MobileIdentityData blacklist files with an empty plist, then locks them and the trustd OCSP cache with chflags schg so they cannot be rewritten. Patch clears schg first when re-running.")
+                    Text("Overwrites MobileIdentityData blacklist files with an empty plist, then locks them and the trustd OCSP cache with chflags. If running as root it sets SF_IMMUTABLE (schg); otherwise it sets UF_IMMUTABLE (uchg), which the file owner can apply without root. Patch clears both lock bits before rewriting.")
                 }
 
                 Section {
@@ -82,13 +86,13 @@ struct WhitelistView: View {
                             Text(f.name)
                                 .font(.system(size: 13, design: .monospaced))
                             Spacer()
-                            Text(schgStatus[f.path] ?? "(not checked)")
+                            Text(lockStatus[f.path] ?? "(not checked)")
                                 .font(.system(size: 13, design: .monospaced))
                                 .foregroundColor(.secondary)
                         }
                     }
                 } header: {
-                    Text("schg Status")
+                    Text("Lock Status")
                 }
 
                 ForEach(files) { f in
@@ -115,7 +119,7 @@ struct WhitelistView: View {
             .onAppear {
                 if mgr.sbxready {
                     loadall()
-                    checkschgstatus()
+                    checklockstatus()
                 }
             }
         }
@@ -158,12 +162,12 @@ struct WhitelistView: View {
 
         var failures: [String] = []
 
-        // A previous Patch run leaves these files schg-locked, which would
-        // make the writes below fail. Clear the flag first; files that are
-        // not locked (or do not exist yet) need no chflags call at all.
+        // Clear any previous lock first. If the file is schg-locked and we
+        // are not root this can fail; the write path may still succeed via
+        // VFS, but the failure is reported.
         for f in lockFiles {
-            if let failure = setschg(path: f.path, enabled: false) {
-                failures.append("\(f.name): \(failure)")
+            if let failure = setlock(path: f.path, enabled: false) {
+                failures.append("\(f.name) unlock: \(failure)")
             }
         }
 
@@ -177,72 +181,126 @@ struct WhitelistView: View {
         // Lock everything again, including the OCSP cache, so trustd and
         // MobileIdentityData cannot repopulate the blacklist.
         for f in lockFiles {
-            if let failure = setschg(path: f.path, enabled: true) {
-                failures.append("\(f.name): \(failure)")
+            if let failure = setlock(path: f.path, enabled: true) {
+                failures.append("\(f.name) lock: \(failure)")
             }
         }
 
         if failures.isEmpty {
-            status = "Patched all files and set schg!"
+            status = "Patched all files and locked with chflags!"
         } else {
             status = "Finished with failures: \(failures.joined(separator: ", "))"
         }
 
         loadall()
-        checkschgstatus()
+        checklockstatus()
     }
 
-    private func checkschgstatus() {
+    private func checklockstatus() {
         guard mgr.sbxready else {
             status = "sandbox escape not ready"
             return
         }
         var next: [String: String] = [:]
         for f in lockFiles {
-            if let flags = fileflags(path: f.path) {
-                let locked = flags & Self.schgFlag != 0
-                next[f.path] = String(
-                    format: "schg %@ (flags 0x%x)",
-                    locked ? "ON" : "OFF",
-                    flags
-                )
+            if let st = statInfo(path: f.path) {
+                next[f.path] = describeLock(flags: st.st_flags, uid: st.st_uid)
             } else {
                 next[f.path] = "(missing)"
             }
         }
-        schgStatus = next
+        lockStatus = next
     }
 
-    private func fileflags(path: String) -> UInt32? {
+    private func statInfo(path: String) -> stat? {
         var st = stat()
         guard stat(path, &st) == 0 else {
             return nil
         }
-        return st.st_flags
+        return st
     }
 
-    // Returns nil on success, when the file is missing, or when it already
-    // has the requested state. Otherwise returns a failure description.
-    // Note that setting or clearing SF_IMMUTABLE normally requires
-    // superuser privileges, so this can fail with EPERM even after a
-    // sandbox escape; the errno is surfaced to the user either way.
-    private func setschg(path: String, enabled: Bool) -> String? {
-        guard let flags = fileflags(path: path) else {
-            return nil
+    private func describeLock(flags: UInt32, uid: uid_t) -> String {
+        let sf = (flags & Self.sfImmutable) != 0
+        let uf = (flags & Self.ufImmutable) != 0
+        let state: String
+        if sf {
+            state = "schg ON"
+        } else if uf {
+            state = "uchg ON"
+        } else {
+            state = "unlocked"
         }
-        let newFlags = enabled ? flags | Self.schgFlag : flags & ~Self.schgFlag
-        guard newFlags != flags else {
-            return nil
+        return "\(state) (0x\(String(flags, radix: 16)), uid \(uid))"
+    }
+
+    private func flagName(_ flag: UInt32) -> String {
+        if flag == Self.sfImmutable { return "schg" }
+        if flag == Self.ufImmutable { return "uchg" }
+        return "0x\(String(flag, radix: 16))"
+    }
+
+    private func applyFlag(path: String, flag: UInt32) -> String? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        let flags = st.st_flags
+        if (flags & flag) != 0 { return nil }
+
+        let newFlags = flags | flag
+        if chflags(path, newFlags) != 0 {
+            let e = errno
+            return "errno=\(e) \(String(cString: strerror(e)))"
         }
-        guard chflags(path, newFlags) == 0 else {
-            return "chflags \(enabled ? "schg" : "noschg") failed: errno=\(errno) \(String(cString: strerror(errno)))"
-        }
-        // Verify the flag actually stuck rather than trusting chflags.
-        guard let verified = fileflags(path: path),
-              (verified & Self.schgFlag != 0) == enabled else {
-            return "chflags \(enabled ? "schg" : "noschg") did not take effect"
+
+        var vst = stat()
+        if stat(path, &vst) == 0, (vst.st_flags & flag) == 0 {
+            return "did not take effect (flags=0x\(String(vst.st_flags, radix: 16)))"
         }
         return nil
+    }
+
+    // Returns nil on success, when the file is missing, or when it is
+    // already in the requested state. Otherwise returns a failure string.
+    //
+    // On Darwin, SF_IMMUTABLE (schg) requires euid 0. UF_IMMUTABLE (uchg)
+    // can be applied by the file owner without root, so non-root processes
+    // use uchg and root uses schg.
+    private func setlock(path: String, enabled: Bool) -> String? {
+        var st = stat()
+        guard stat(path, &st) == 0 else {
+            return nil
+        }
+
+        if enabled {
+            if (st.st_flags & Self.lockMask) != 0 {
+                return nil
+            }
+
+            let preferred: UInt32 = (geteuid() == 0) ? Self.sfImmutable : Self.ufImmutable
+            if let err = applyFlag(path: path, flag: preferred) {
+                let fallback: UInt32 = (preferred == Self.sfImmutable) ? Self.ufImmutable : Self.sfImmutable
+                if let err2 = applyFlag(path: path, flag: fallback) {
+                    var cur = st
+                    if stat(path, &cur) != 0 { cur = st }
+                    return "chflags \(flagName(preferred)) failed: \(err); fallback \(flagName(fallback)) failed: \(err2) [euid=\(geteuid()), file uid=\(cur.st_uid), flags=0x\(String(cur.st_flags, radix: 16))]"
+                }
+            }
+            return nil
+        } else {
+            let newFlags = st.st_flags & ~Self.lockMask
+            if newFlags == st.st_flags {
+                return nil
+            }
+            if chflags(path, newFlags) != 0 {
+                let e = errno
+                return "chflags nolock failed: errno=\(e) \(String(cString: strerror(e))) [euid=\(geteuid()), file uid=\(st.st_uid), flags=0x\(String(st.st_flags, radix: 16))]"
+            }
+            var vst = stat()
+            if stat(path, &vst) == 0, (vst.st_flags & Self.lockMask) != 0 {
+                return "chflags nolock did not clear all lock bits (flags=0x\(String(vst.st_flags, radix: 16)))"
+            }
+            return nil
+        }
     }
 
     private func sbxread(path: String, maxSize: Int) -> Data? {
